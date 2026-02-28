@@ -26,37 +26,44 @@ All scripts at `~/.claude/skills/pcap-deep-analysis/scripts/`.
 | `generate_comparison.py` | L2 | 2× JSON → comparison Excel report |
 | `excel_styles.py` | L2 | Shared styling module |
 
-## Workflows
+## Workflow 1: Single-Device Analysis
 
-### Workflow 1: L1 Basic Analysis
+Use when someone provides a pcapng file and wants to understand what a device is doing or why it's failing.
 
-Run when the user provides a pcapng file and wants initial triage.
+### Step 1: L1 Triage
 
 ```bash
 python3 ~/.claude/skills/pcap-deep-analysis/scripts/analyze_nvr.py \
   -i <capture.pcapng> -d <device_ip> -m <model> --bidirectional
 ```
 
+Use `--bidirectional` because you need both the device's outbound queries AND the responses it receives — without responses you can't distinguish "DNS query sent but never answered" from "DNS resolved successfully."
+
 Add `-w whitelist.csv` if the user provides a whitelist.
 
-Read the generated text report and CSVs. If the problem is obvious, stop here. Escalate to Workflow 2 when the report shows:
-- Far fewer DNS domains than expected
-- No TUTK/P2P connections despite valid device UID
-- Hundreds of repeated DNS queries to a single domain
+Read the generated text report and CSVs. If the problem is clear from L1 alone, synthesize your findings and stop — no need to go deeper when the answer is already obvious.
 
-### Workflow 2: L2 Single-Device Deep Analysis
+### When to escalate to L2
 
-Run when L1 raised unanswered questions, or the user requests deep/temporal analysis.
+Escalate when L1 results raise questions they can't answer:
+
+- **Far fewer DNS domains than expected** — suggests entire firmware modules aren't initializing, but L1 can't tell you why
+- **No TUTK/P2P connections despite valid device UID** — the device should be reaching P2P servers but isn't; need a timeline to see where init stalls
+- **Hundreds of repeated DNS queries to one domain** — indicates a retry loop, but L1 can't show the timing pattern or what's blocking
+- **DNS failures visible but impact unclear** — L1 shows a query failed but can't tell you whether it blocked other services downstream
+
+### Step 2: L2 Deep Analysis
 
 ```bash
-# Step 1: Extract data from pcapng -> JSON
+# Extract structured data (runs 7 tshark passes — each targets a different
+# protocol layer using display filters that can't be combined into one pass)
 python3 ~/.claude/skills/pcap-deep-analysis/scripts/extract_device_data.py \
   --pcapng <capture.pcapng> \
   --device-ip <device_ip> \
   --model <model> \
   --output <output_dir>/device_data.json
 
-# Step 2: Generate Excel report from JSON
+# Generate Excel report with timeline, DNS analysis, and connection map
 python3 ~/.claude/skills/pcap-deep-analysis/scripts/generate_single_report.py \
   --data <output_dir>/device_data.json \
   --output <output_dir>/<model>_analysis_report.xlsx
@@ -64,19 +71,41 @@ python3 ~/.claude/skills/pcap-deep-analysis/scripts/generate_single_report.py \
 
 Multiple capture files: pass `--pcapng file1.pcapng --pcapng file2.pcapng`.
 
-After generating, open and analyze the Excel report. Apply Layer 2-5 analysis methods below as needed.
+After generating, open and analyze the Excel report. L2 reveals things L1 cannot:
 
-### Workflow 3: L2 Two-Device Comparison
+- **DNS response codes** — SERVFAIL and NOERROR-with-0-answers both result in "no IP resolved" in L1, but the causes are completely different. SERVFAIL means the DNS server itself can't resolve the domain (broken NS delegation or the domain isn't properly wired up). NOERROR with 0 answers means the domain zone exists but someone removed the A record. The fix is different for each, so distinguishing them matters.
+- **Boot sequence timeline** with millisecond precision — shows the exact initialization order and where delays occur.
+- **Inter-frame timing patterns** that reveal how firmware is structured internally:
 
-Run when the user has captures from both a working and broken device.
+  | Pattern | What it means | Likely firmware code |
+  |---------|---------------|---------------------|
+  | Queries A and B sent <10ms apart | Async/parallel init — services start independently | `dns_query_async(A); dns_query_async(B);` |
+  | Query A → Response A (50ms) → Query B | Sequential init — each service waits for the previous | `ip = dns_resolve(A); dns_resolve(B);` |
+  | Query A → Error (500ms) → 5s silence → retry A | Blocking on failure — error handler stalls everything | `if (dns_resolve(A) != OK) { sleep(5); retry; }` |
+
+  A gap of >1 second between a DNS response and the next outbound packet almost always indicates the firmware hit an error handler or sleep loop. Normal response processing takes <100ms, so multi-second silence after a response is a strong signal of blocking behavior.
+
+### When to go deeper with manual tshark
+
+If the Excel report still doesn't fully explain the problem — for example, you see a suspicious timing gap but need frame-level detail, or you need to inspect a protocol the scripts don't extract — read `references/manual_tshark_commands.md` for ad-hoc tshark commands covering temporal boot reconstruction, DNS response classification, and frame-level timing analysis.
+
+### TUTK/P2P devices
+
+If DNS queries show domains containing `tutk`, `iotc`, `kalay`, or `p2p`, the device uses ThroughTek's P2P platform. Read `references/tutk_checks.md` for TUTK-specific verification steps, common domains, and port checks.
+
+## Workflow 2: Two-Device Comparison
+
+Use when the user has captures from both a working and broken device (ideally same firmware baseline). Skip L1 and go straight to structured extraction — the comparison itself is the most powerful analysis because the working device serves as ground truth.
 
 ```bash
 # Extract both devices
 python3 ~/.claude/skills/pcap-deep-analysis/scripts/extract_device_data.py \
-  --pcapng <normal.pcapng> --device-ip <normal_ip> --model <normal_model> --output <normal_dir>/device_data.json
+  --pcapng <normal.pcapng> --device-ip <normal_ip> --model <normal_model> \
+  --output <normal_dir>/device_data.json
 
 python3 ~/.claude/skills/pcap-deep-analysis/scripts/extract_device_data.py \
-  --pcapng <broken.pcapng> --device-ip <broken_ip> --model <broken_model> --output <broken_dir>/device_data.json
+  --pcapng <broken.pcapng> --device-ip <broken_ip> --model <broken_model> \
+  --output <broken_dir>/device_data.json
 
 # Generate comparison report
 python3 ~/.claude/skills/pcap-deep-analysis/scripts/generate_comparison.py \
@@ -85,152 +114,49 @@ python3 ~/.claude/skills/pcap-deep-analysis/scripts/generate_comparison.py \
   --output <broken_dir>/comparison_report.xlsx
 ```
 
-After generating, analyze the comparison Excel. Focus on domains queried by the normal device but absent from the broken device — these indicate entire firmware code paths that never execute.
+After generating, focus the comparison analysis on these signals (in priority order):
 
-## Analysis Layers (Reference)
+1. **Domains queried by normal but absent from broken** — These aren't failed queries; they're entire firmware code paths that never executed. This usually points to an initialization dependency: something early in boot failed, and everything downstream never started.
+2. **Same domain, different response codes** — Normal gets NOERROR, broken gets SERVFAIL. Indicates DNS infrastructure differences or server-side changes.
+3. **Boot timing divergence** — Align by event type (first DNS query, first TCP SYN) and look for where the two devices' timelines diverge. The point of divergence is usually close to the root cause.
 
-### Layer 1: Basic Analysis
+## Presenting Your Findings
 
-```bash
-python3 ~/.claude/skills/pcap-deep-analysis/scripts/analyze_nvr.py \
-  -i <capture.pcapng> -d <device_ip> -m <model> --bidirectional
-```
+After analysis, synthesize what you found into a clear narrative. Don't dump raw data — the user needs actionable understanding.
 
-Read the generated text report and CSVs. Proceed to Layer 2+ when basic analysis shows anomalies that need deeper investigation.
+**Structure findings as:**
 
-### Layer 2: Temporal Boot Sequence Reconstruction
+1. **One-sentence summary** — State the core problem up front. Example: "The device's P2P service never initializes because a blocking DNS failure for `gm.iotcplatform.com` stalls the entire boot sequence at T+3.2s."
 
-Extract the complete chronological timeline of the device's first actions after boot.
+2. **Evidence chain** — Walk through the specific data points that support the conclusion, in logical order. Reference Excel sheets, specific domains, timing values, and response codes. Connect each piece of evidence to the next so the reader can follow the causal reasoning.
 
-**Step 1**: Extract ALL device packets ordered by time:
-```bash
-tshark -r <file> \
-  -Y "ip.src==<device_ip> or ip.dst==<device_ip>" \
-  -T fields \
-  -e frame.time_relative -e frame.time -e ip.src -e ip.dst \
-  -e _ws.col.Protocol -e dns.qry.name -e dns.flags.response \
-  -e dns.flags.rcode -e dns.a -e icmp.type -e tcp.dstport -e udp.dstport
-```
+3. **Root cause classification** — Name the specific failure mechanism (see Common Root Cause Patterns below). Be explicit about confidence: say "confirmed" when the data shows the complete causal chain, and "hypothesis" when the data is consistent but doesn't prove causation.
 
-**Step 2**: Identify phases by timing gaps:
-- **Phase A** (0~5s): First DNS queries — service initialization order
-- **Phase B** (5~30s): UDP/TCP connections — which services connected
-- **Phase C** (30s+): Steady-state — keepalive intervals and retry cycles
+4. **Recommended actions** — Be specific enough for someone to act on. "Add an A record for `gm.iotcplatform.com` pointing to the current master server IP" rather than "fix DNS configuration."
 
-**Step 3**: Look for "dead silence" gaps (periods with ZERO packets):
-- Synchronous blocking (firmware waiting for a response)
-- Sleep/retry loops
-- Failed initialization causing code path to stall
+### When to stop
 
-A gap of >1 second between a DNS response and the next outbound packet is a strong indicator of synchronous blocking logic.
-
-### Layer 3: DNS Response Code Deep-Dive
-
-Extract and classify every DNS response:
-
-```bash
-tshark -r <file> \
-  -Y "dns.flags.response==1 and ip.dst==<device_ip>" \
-  -T fields -e dns.qry.name -e dns.flags.rcode -e dns.a -e dns.count.answers
-```
-
-Rcode classification:
-
-| Rcode | Name | Meaning | Implication |
-|-------|------|---------|-------------|
-| 0 | NOERROR | Success | Check answer count. If 0 answers: domain exists but no A record configured |
-| 1 | FORMERR | Format error | Client sent malformed query |
-| 2 | SERVFAIL | Server failure | DNS server cannot resolve — NS records broken or domain not properly delegated |
-| 3 | NXDOMAIN | Domain doesn't exist | Domain not registered or typo in config |
-| 5 | REFUSED | Query refused | DNS server policy rejection |
-
-Critical distinction: NOERROR with 0 answers vs SERVFAIL — both result in "no IP" but causes differ completely. NOERROR+empty = domain zone exists but A record removed. SERVFAIL = DNS infrastructure itself is broken.
-
-### Layer 4: Multi-Device Comparison
-
-Compare captures from a working device and a broken device (same firmware baseline).
-
-**Step 1**: Extract unique DNS domains from each:
-```bash
-tshark -r <file> \
-  -Y "dns.qry.name and (ip.src==<device_ip> or ip.dst==<device_ip>)" \
-  -T fields -e dns.qry.name | sort -u
-```
-
-**Step 2**: Build a comparison table:
-- Which domains each device queries
-- DNS response codes for shared domains
-- Which domains are MISSING from the broken device
-
-**Step 3**: Compare boot timing:
-- Extract the first N outbound packets from each device
-- Align by event type (first DNS query, first TCP SYN, etc.)
-- Look for timing differences indicating different code paths
-
-### Layer 5: Frame-Level Root Cause Determination
-
-Use precise inter-frame timing to distinguish:
-
-1. **Async/parallel init**: Multiple DNS queries sent within <10ms of each other without waiting for responses.
-2. **Synchronous sequential init**: DNS queries spaced by the response time of the previous query. Pattern: Query A → Response A (Xms) → Query B.
-3. **Blocking-on-failure**: Query → Error Response → LONG GAP (seconds) → Retry same query. The gap with NO other activity proves the code bails out of the init function.
-
-Key measurements:
-- Time between sending Query A and sending Query B (inter-query gap)
-- Time between receiving Response A and sending Query B (post-response gap)
-- Time between receiving an error response and ANY next packet (dead-silence duration)
-
-Timing pattern → pseudocode inference:
-
-| Pattern | Likely Code |
-|---------|-------------|
-| Query A, Query B sent <10ms apart | `dns_query_async(A); dns_query_async(B);` |
-| Query A, Response A (50ms), Query B | `ip = dns_resolve(A); /* proceeds */ dns_resolve(B);` |
-| Query A, Error Response (500ms), 5s silence, Query A retry | `if (dns_resolve(A) != OK) { sleep(5); goto retry; }` |
-
-## TUTK/P2P Specific Checks
-
-For devices using ThroughTek TUTK P2P platform:
-
-```bash
-# DNS queries for TUTK infrastructure
-tshark -r <file> -Y 'dns.qry.name contains "tutk" or dns.qry.name contains "iotc" or dns.qry.name contains "kalay" or dns.qry.name contains "p2p"' -T fields -e dns.qry.name | sort -u
-
-# TUTK master server connections (UDP 10240)
-tshark -r <file> -Y "udp.dstport==10240 and ip.src==<device_ip>" -T fields -e ip.dst | sort -u
-
-# STUN/TURN NAT traversal (UDP 3478)
-tshark -r <file> -Y "udp.dstport==3478 and ip.src==<device_ip>" -T fields -e ip.dst | sort -u
-```
-
-Common TUTK domains:
-- `gm.iotcplatform.com` — global P2P master
-- `cm.kalay.net.cn` — China/Kalay P2P master
-- `m*.iotcplatform.com` — regional masters
-
-## Excel Report Generation
-
-Read `references/excel_report_guide.md` for template structure and openpyxl patterns.
-
-**Single-device sheets:**
-1. Summary (device info + key findings with PASS/FAIL/WARN status)
-2. Chronological Timeline (phased: boot, steady-state, cycles)
-3. DNS Queries (domain, count, rcode, resolved IPs, purpose, risk)
-4. External Connections (IP, protocol, port, domain, service, direction)
-
-**Comparison sheets (additional):**
-5. Boot Sequence Comparison (side-by-side timing)
-6. DNS Domain Comparison (queried-by-A vs queried-by-B matrix)
-7. Root Cause Analysis (evidence table + hypothesis ranking + recommended actions)
+- **Stop at L1** if the problem is obvious (e.g., device is querying a clearly wrong domain, or firewall is blocking everything)
+- **Stop at L2** if you can trace a complete causal chain from the initial failure through to the observed symptoms
+- **Go to manual tshark** only if the scripts' output has specific gaps you need to fill
+- **Don't keep digging for completeness** — if you have a confident root cause with supporting evidence, that's enough
 
 ## Common Root Cause Patterns
 
-1. **Synchronous DNS blocking**: One failed DNS query blocks all subsequent service initialization. Fix: make each service init independent.
-2. **Domain migration incomplete**: Server config changed but DNS records not updated. Shows as SERVFAIL or NOERROR with empty A records.
-3. **Config overwrite**: Changing one service domain accidentally removes other domain entries. Shows as domains present in working device but absent from broken device.
-4. **DNS cache poisoning / NXDOMAIN caching**: Device caches a negative DNS result and never retries. Shows as initial failure followed by permanent absence of queries.
-5. **Firewall/NAT blocking**: DNS resolves but TCP/UDP connections fail silently. Shows as successful DNS followed by repeated SYN with no SYN-ACK.
+1. **Synchronous DNS blocking** — One failed DNS query blocks all subsequent service initialization because the firmware resolves domains sequentially and bails on first error. Evidence: boot timeline shows Query A fails → long silence → retry A, with services B/C/D never attempted. Fix: make each service init independent.
+
+2. **Domain migration incomplete** — Server infrastructure changed but DNS records weren't updated. Shows as SERVFAIL (NS delegation broken) or NOERROR with empty A records (zone exists, record removed). Fix: update DNS records or firmware config to match current infrastructure.
+
+3. **Config overwrite** — Changing one service domain accidentally removes other domain entries from device config. Shows as domains present in working device but completely absent from broken device — no queries at all, not even failed ones. Fix: verify config write logic preserves unrelated entries.
+
+4. **Negative DNS caching** — Device caches a failed DNS result and never retries for the session lifetime. Shows as initial burst of queries → permanent silence for that domain. Fix: implement cache TTL or retry-on-failure logic.
+
+5. **Firewall/NAT blocking** — DNS resolves successfully but TCP/UDP connections fail silently. Shows as successful DNS followed by repeated SYN packets with no SYN-ACK. Fix: check firewall rules for the resolved IP and port.
+
+## Excel Report Generation
+
+Read `references/excel_report_guide.md` for template structure, openpyxl patterns, and color-coding conventions.
 
 ---
 
-For human-readable usage examples and workflow guidance, see [README.md](README.md).
+For human-readable usage examples, see [README.md](README.md).
